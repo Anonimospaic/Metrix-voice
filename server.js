@@ -19,22 +19,23 @@ const server = http.createServer((req, res) => {
 });
 
 const users = new Map();     // id -> { ws, name, pos }
-const pending = new Map();   // requestId -> user id
+const pending = new Map();   // requestId -> { userId, kind }
 let mc = null;               // the Minecraft connection (the host)
 
 const send = (ws, msg) => ws.readyState === 1 && ws.send(JSON.stringify(msg));
 const status = () => users.forEach(u => send(u.ws, { type: "status", minecraft: !!mc }));
 
 function volume(a, b) {
+  if (mc && b.muted) return 0; // muted from the tablet inside Minecraft
   if (!mc) return 1; // test mode: Minecraft not connected, everyone hears everyone
   if (!a.pos || !b.pos || a.pos.dim !== b.pos.dim) return 0;
   const d = Math.hypot(a.pos.x - b.pos.x, a.pos.y - b.pos.y, a.pos.z - b.pos.z);
   return Math.max(0, Math.min(1, (MAX - d) / (MAX - FULL)));
 }
 
-function command(line, userId) {
+function command(line, userId, kind) {
   const requestId = crypto.randomUUID();
-  pending.set(requestId, userId);
+  pending.set(requestId, { userId, kind });
   send(mc, {
     header: { version: 1, requestId, messagePurpose: "commandRequest", messageType: "commandRequest" },
     body: { version: 1, origin: { type: "player" }, commandLine: line },
@@ -44,11 +45,16 @@ function command(line, userId) {
 function onMinecraft(raw) {
   let msg;
   try { msg = JSON.parse(raw); } catch { return; }
-  const id = pending.get(msg.header?.requestId);
-  if (id === undefined) return;
+  const request = pending.get(msg.header?.requestId);
+  if (!request) return;
   pending.delete(msg.header.requestId);
-  const user = users.get(id);
+  const user = users.get(request.userId);
   if (!user) return;
+  if (request.kind === "muted") {
+    // the player only matches when they have the mute tag
+    user.muted = msg.body?.statusCode === 0 && String(msg.body?.details || msg.body?.statusMessage || "").includes("uniqueId");
+    return;
+  }
   user.pos = null;
   const text = String(msg.body?.details || msg.body?.statusMessage || "");
   const start = text.indexOf("[");
@@ -63,7 +69,10 @@ function onMinecraft(raw) {
 setInterval(() => {
   if (mc) {
     pending.clear();
-    users.forEach((u, id) => command(`querytarget @a[name="${u.name}"]`, id));
+    users.forEach((u, id) => {
+      command(`querytarget @a[name="${u.name}"]`, id, "position");
+      command(`querytarget @a[name="${u.name}",tag=mx_muted]`, id, "muted");
+    });
   }
   users.forEach((me, myId) => {
     const volumes = {};
@@ -85,7 +94,7 @@ voiceWss.on("connection", ws => {
       if (m.password !== ROOM_PASSWORD) return send(ws, { type: "error", text: "Wrong password" });
       if (!/^[^"\\\n]{1,32}$/.test(name)) return send(ws, { type: "error", text: "Invalid name" });
       const peers = [...users].map(([pid, u]) => ({ id: pid, name: u.name }));
-      users.set(id, { ws, name, pos: null });
+      users.set(id, { ws, name, pos: null, muted: false });
       send(ws, { type: "joined", peers });
       status();
     } else if (m.type === "signal" && users.has(id) && users.has(m.to)) {
