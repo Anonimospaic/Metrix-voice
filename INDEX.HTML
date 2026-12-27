@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Metrix Voice</title>
+<style>
+body{margin:0;background:#05070d;color:#fff;font:16px system-ui,sans-serif;display:flex;justify-content:center}
+main{width:100%;max-width:380px;padding:24px}
+h1{color:#27b4ff;text-align:center}
+input,button{box-sizing:border-box;width:100%;padding:14px;margin:6px 0;border-radius:10px;border:0;font-size:16px}
+button{background:#1583ff;color:#fff;font-weight:700}
+li{padding:6px 0}
+#room{display:none}
+</style>
+<main>
+<h1>METRIX VOICE</h1>
+<form id="join">
+  <input id="name" placeholder="Minecraft name (exact)" required maxlength="32">
+  <input id="password" type="password" placeholder="Room password" required>
+  <button>Join voice</button>
+</form>
+<div id="room">
+  <p id="status"></p>
+  <ul id="list"></ul>
+  <button id="mute">Mute mic</button>
+</div>
+<p id="error"></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const peers = new Map(); // id -> { pc, gain, item, name, queue }
+let ws, mic, audio, inGame = false;
+const RTC = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+const send = m => ws.send(JSON.stringify(m));
+
+$("join").onsubmit = async e => {
+  e.preventDefault();
+  $("error").textContent = "";
+  try {
+    audio = audio || new AudioContext();
+    await audio.resume();
+    mic = mic || await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  } catch { $("error").textContent = "Allow the microphone to continue."; return; }
+  if (ws) ws.close();
+  ws = new WebSocket(location.origin.replace(/^http/, "ws") + "/voice");
+  ws.onopen = () => send({ type: "join", name: $("name").value, password: $("password").value });
+  ws.onmessage = onMessage;
+  ws.onclose = () => {
+    peers.forEach((_, id) => drop(id));
+    $("join").style.display = "block"; $("room").style.display = "none";
+  };
+};
+
+let chain = Promise.resolve();
+function onMessage(e) {
+  const m = JSON.parse(e.data);
+  chain = chain.then(() => handle(m)).catch(err => console.error(err));
+}
+
+async function handle(m) {
+  if (m.type === "error") $("error").textContent = m.text;
+  if (m.type === "joined") {
+    $("join").style.display = "none"; $("room").style.display = "block";
+    for (const p of m.peers) {
+      const peer = connect(p.id, p.name);
+      await peer.pc.setLocalDescription(await peer.pc.createOffer());
+      send({ type: "signal", to: p.id, data: { sdp: peer.pc.localDescription } });
+    }
+  }
+  if (m.type === "signal") {
+    const peer = peers.get(m.from) || connect(m.from, m.name);
+    if (m.data.sdp) {
+      await peer.pc.setRemoteDescription(m.data.sdp);
+      for (const c of peer.queue.splice(0)) await peer.pc.addIceCandidate(c);
+      if (m.data.sdp.type === "offer") {
+        await peer.pc.setLocalDescription(await peer.pc.createAnswer());
+        send({ type: "signal", to: m.from, data: { sdp: peer.pc.localDescription } });
+      }
+    } else if (m.data.ice) {
+      if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(m.data.ice);
+      else peer.queue.push(m.data.ice);
+    }
+  }
+  if (m.type === "left") drop(m.id);
+  if (m.type === "status") inGame = m.minecraft;
+  if (m.type === "volumes") {
+    $("status").textContent = !inGame ? "Test mode: Minecraft not connected, everyone hears everyone."
+      : m.found ? "Proximity ON" : "You were not found in the world. Check your name.";
+    for (const [id, v] of Object.entries(m.volumes)) {
+      const p = peers.get(id);
+      if (!p) continue;
+      p.gain.gain.value = v;
+      const link = p.pc.connectionState === "connected" ? Math.round(v * 100) + "%" : p.pc.connectionState;
+      p.item.textContent = p.name + " - " + link;
+    }
+  }
+}
+
+function connect(id, name) {
+  const pc = new RTCPeerConnection(RTC);
+  const gain = audio.createGain();
+  gain.gain.value = 0;
+  gain.connect(audio.destination);
+  const item = document.createElement("li");
+  item.textContent = name;
+  $("list").append(item);
+  const peer = { pc, gain, item, name, queue: [] };
+  peers.set(id, peer);
+  mic.getTracks().forEach(t => pc.addTrack(t, mic));
+  pc.onicecandidate = e => e.candidate && send({ type: "signal", to: id, data: { ice: e.candidate } });
+  pc.ontrack = e => {
+    // Chrome only feeds WebAudio if the stream is also attached to a media element
+    peer.sink = new Audio();
+    peer.sink.muted = true;
+    peer.sink.srcObject = e.streams[0];
+    peer.sink.play().catch(() => {});
+    audio.createMediaStreamSource(e.streams[0]).connect(gain);
+  };
+  return peer;
+}
+
+function drop(id) {
+  const p = peers.get(id);
+  if (!p) return;
+  p.pc.close(); p.gain.disconnect(); p.item.remove(); peers.delete(id);
+}
+
+$("mute").onclick = () => {
+  const t = mic.getAudioTracks()[0];
+  t.enabled = !t.enabled;
+  $("mute").textContent = t.enabled ? "Mute mic" : "Unmute mic";
+};
+</script>
+</html>
